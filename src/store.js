@@ -75,4 +75,8 @@ function cleanup() {
 const cleanupTimer = setInterval(cleanup, CLEANUP_INTERVAL_MS);
 cleanupTimer.unref();  // run only when there are active request, no need to keep the process alive just for cleanup
 
-module.exports = { checkRateLimit, getStats };
+function _reset() {
+  store.clear();
+}
+
+module.exports = { checkRateLimit, getStats, _reset };

@@ -2,37 +2,45 @@
 
 A production-considerate in-memory rate-limited API built with Node.js and Express.
 
-## How it works
+---
 
-Each user gets a **sliding window** of 60 seconds. The store tracks the timestamp of every request per user. On each incoming request:
+## Steps to run the project
 
-1. Timestamps older than 60s are dropped from the user's list
-2. If the remaining count is **≥ 5** → reject with `429`
-3. Otherwise → push the current timestamp and allow the request
-
-## Project structure
-
-```
-src/
-  index.js    — Express app entry point
-  store.js    — In-memory store, rate limit logic, TTL cleanup
-  routes.js   — Route handlers
-.env          — Environment config (PORT)
-```
-
-## Setup
+**Prerequisites:** Node.js v18+
 
 ```bash
+# 1. Clone the repo
+git clone https://github.com/hemang191/api-rate-limiting.git
+cd api-rate-limiting
+
+# 2. Install dependencies
 npm install
+
+# 3. Start the server
 npm start
 ```
-Server runs on `http://localhost:3000` by default.
+
+Server runs on `http://localhost:3000` by default. Port can be overridden via the `PORT` env variable.
+
+### Try it out
+
+```bash
+# Send a request
+curl -X POST http://localhost:3000/request \
+  -H "Content-Type: application/json" \
+  -d '{"user_id": "alice", "payload": "hello"}'
+
+# View stats
+curl http://localhost:3000/stats
+```
+
+---
 
 ## API
 
 ### POST /request
 
-Accepts a request on behalf of a user. Rate limited to 5 requests per user per minute.
+Rate limited to 5 requests per user per minute.
 
 **Request body:**
 ```json
@@ -87,16 +95,37 @@ Returns per-user request statistics.
 | `currentWindowCount` | Requests in the current 60s window |
 | `remainingInWindow` | How many more requests are allowed right now |
 
+---
 
+## Design decisions
 
-## Memory cleanup
+### Sliding window log (not fixed window)
+A fixed window resets the counter every minute on the clock. This allows a burst — a user could send 5 requests at 12:00:59 and another 5 at 12:01:00. The sliding window tracks actual timestamps and always looks at the last 60 seconds from *now*, so a user can never burst more than 5 requests in any 60-second period.
 
-A background timer runs every 5 minutes and evicts users whose last request was more than 60 seconds ago. These users hold no useful rate-limiting state, so removing them keeps memory bounded. The timer uses `.unref()` so it won't prevent the process from exiting (important for clean test teardowns).
+### In-memory Map
+Each entry stores `{ timestamps[], totalRequests, blockedRequests }` per user. The timestamps array is the source of truth — everything else is derived from it. Simple, fast, and requires no external dependency.
 
-## Limitations
+### Concurrency safety
+Node.js is single-threaded. The event loop processes one request at a time, so the read-modify-write on the timestamps array is atomic with no race conditions within a single process. No mutex or locking needed.
 
-| Limitation | Production solution |
-|---|---|
-| Single-process only — rate limits are not shared across multiple server instances . We. can use Redis with a Lua script for atomic distributed rate limiting |
-| State is lost on restart | Persist timestamps to Redis or a database |
-| No authentication — `user_id` is user-supplied and can be spoofed | Derive `user_id` from a verified JWT or session token |
+### TTL cleanup
+A background timer runs every 5 minutes and evicts users whose last request was more than 60 seconds ago. These users hold no useful rate-limiting state, so removing them keeps memory bounded over time. The timer uses `.unref()` so it won't prevent the process from exiting during tests.
+
+### Retry-After header
+When returning a `429`, the response includes a `Retry-After` header and `retryAfterSeconds` in the body. This is calculated as: `oldest_timestamp_in_window + 60s - now`, telling the client exactly when their oldest request will fall out of the window.
+
+---
+
+## What I would improve with more time
+
+### 1. Distributed rate limiting with Redis
+The current implementation only works correctly on a single process. In a multi-instance deployment, each instance has its own store so the rate limit is effectively multiplied. The fix is to move the sliding window state into Redis and use a Lua script to make the check-and-update atomic.
+
+### 2. Authentication
+Right now `user_id` is user-supplied in the request body and can be spoofed. In production, `user_id` should be derived from a verified JWT or session token so users can only consume their own quota.
+
+### 3. Configurable rate limit rules
+The limit (5 req/min) is hardcoded. A real system would support per-user or per-tier limits (e.g. free vs paid), loaded from config or a database.
+
+### 4. Persistence across restarts
+All state lives in memory and is lost on restart. Storing state in Redis would solve both this and the distributed problem above.
